@@ -106,6 +106,11 @@ TOOL_SCHEMA = {
                             "close_app",
                             "focus_app",
                             "list_open_windows",
+                            "remember_fact",
+                            "list_memories",
+                            "forget_fact",
+                            "clear_memories",
+                            "update_profile",
                         ],
                     },
                     "parameters": {
@@ -135,6 +140,13 @@ TOOL_SCHEMA = {
                                 "enum": ["up", "down", "set"],
                             },
                             "level": {"type": "integer", "minimum": 0, "maximum": 100},
+                            # memory commands
+                            "fact": {"type": "string"},
+                            "profile_field": {
+                                "type": "string",
+                                "enum": ["name", "city", "preferred_voice", "voice_rate"],
+                            },
+                            "profile_value": {"type": "string"},
                             # tell_joke / small_talk / show_help - no extra params needed
                         },
                         "additionalProperties": False,
@@ -163,6 +175,174 @@ def load_local_configuration():
 
 
 load_local_configuration()
+
+
+class CloudAPI:
+    """Handles cloud API integrations for Ollama, OpenAI, Anthropic, and Groq."""
+
+    def __init__(self):
+        # Ollama config
+        self.ollama_host = os.getenv('JARVIS_OLLAMA_HOST', 'http://127.0.0.1:11434').rstrip('/')
+        self.ollama_model = os.getenv('JARVIS_OLLAMA_MODEL', 'qwen2.5-coder:7b').strip()
+        self.ollama_ready = False
+
+        # OpenAI config
+        self.openai_api_key = os.getenv('OPENAI_API_KEY', '').strip()
+        self.openai_model = os.getenv('JARVIS_OPENAI_MODEL', 'gpt-4o-mini').strip()
+        self.openai_ready = False
+
+        # Anthropic config
+        self.anthropic_api_key = os.getenv('ANTHROPIC_API_KEY', '').strip()
+        self.anthropic_model = os.getenv('JARVIS_ANTHROPIC_MODEL', 'claude-3-haiku-20240303').strip()
+        self.anthropic_ready = False
+
+        # Groq config
+        self.groq_api_key = os.getenv('GROQ_API_KEY', '').strip()
+        self.groq_model = os.getenv('JARVIS_GROQ_MODEL', 'llama-3.1-8b-instant').strip()
+        self.groq_ready = False
+
+        # Initialize readiness
+        self._check_ollama()
+        self._check_openai()
+        self._check_anthropic()
+        self._check_groq()
+
+    def _check_ollama(self):
+        """Check if Ollama is available."""
+        if not requests or not self.ollama_model:
+            return
+        try:
+            response = requests.get(f'{self.ollama_host}/api/tags', timeout=2)
+            response.raise_for_status()
+            installed_models = {item.get('name') for item in response.json().get('models', [])}
+            if self.ollama_model in installed_models:
+                self.ollama_ready = True
+        except Exception:
+            pass
+
+    def _check_openai(self):
+        self.openai_ready = bool(self.openai_api_key)
+
+    def _check_anthropic(self):
+        self.anthropic_ready = bool(self.anthropic_api_key)
+
+    def _check_groq(self):
+        self.groq_ready = bool(self.groq_api_key)
+
+    def chat(self, messages, max_tokens=500, temperature=0.7, provider=None):
+        """Unified chat method for all providers."""
+        if provider == 'ollama' or (not provider and self.ollama_ready):
+            return self._ollama_chat(messages, max_tokens, temperature)
+        if provider == 'anthropic' or (not provider and self.anthropic_ready):
+            return self._anthropic_chat(messages, max_tokens, temperature)
+        if provider == 'openai' or (not provider and self.openai_ready):
+            return self._openai_chat(messages, max_tokens, temperature)
+        if provider == 'groq' or (not provider and self.groq_ready):
+            return self._groq_chat(messages, max_tokens, temperature)
+        return None
+
+    def _ollama_chat(self, messages, max_tokens, temperature):
+        try:
+            response = requests.post(
+                f'{self.ollama_host}/api/chat',
+                json={
+                    'model': self.ollama_model,
+                    'messages': messages,
+                    'stream': False,
+                    'options': {'num_predict': max_tokens, 'temperature': temperature},
+                },
+                timeout=120,
+            )
+            response.raise_for_status()
+            data = response.json()
+            return data.get('message', {}).get('content', '').strip()
+        except Exception as exc:
+            logging.warning('Ollama chat failed: %s', exc)
+            return None
+
+    def _anthropic_chat(self, messages, max_tokens, temperature):
+        try:
+            # Reformat messages for Anthropic (system prompt is separate)
+            system = next((m['content'] for m in messages if m['role'] == 'system'), None)
+            user_msgs = [m for m in messages if m['role'] != 'system']
+
+            headers = {
+                "x-api-key": self.anthropic_api_key,
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json"
+            }
+            payload = {
+                "model": self.anthropic_model,
+                "max_tokens": max_tokens,
+                "messages": user_msgs,
+                "temperature": temperature
+            }
+            if system:
+                payload["system"] = system
+
+            response = requests.post(
+                "https://api.anthropic.com/v1/messages",
+                headers=headers,
+                json=payload,
+                timeout=120
+            )
+            response.raise_for_status()
+            data = response.json()
+            return data.get('content', [{}])[0].get('text', '').strip()
+        except Exception as exc:
+            logging.warning('Anthropic chat failed: %s', exc)
+            return None
+
+    def _openai_chat(self, messages, max_tokens, temperature):
+        try:
+            headers = {
+                "Authorization": f"Bearer {self.openai_api_key}",
+                "Content-Type": "application/json"
+            }
+            payload = {
+                "model": self.openai_model,
+                "messages": messages,
+                "max_tokens": max_tokens,
+                "temperature": temperature
+            }
+            response = requests.post(
+                "https://api.openai.com/v1/chat/completions",
+                headers=headers,
+                json=payload,
+                timeout=120
+            )
+            response.raise_for_status()
+            data = response.json()
+            return data.get('choices', [{}])[0].get('message', {}).get('content', '').strip()
+        except Exception as exc:
+            logging.warning('OpenAI chat failed: %s', exc)
+            return None
+
+    def _groq_chat(self, messages, max_tokens, temperature):
+        try:
+            headers = {
+                "Authorization": f"Bearer {self.groq_api_key}",
+                "Content-Type": "application/json"
+            }
+            payload = {
+                "model": self.groq_model,
+                "messages": messages,
+                "max_tokens": max_tokens,
+                "temperature": temperature
+            }
+            response = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers=headers,
+                json=payload,
+                timeout=120
+            )
+            response.raise_for_status()
+            data = response.json()
+            return data.get('choices', [{}])[0].get('message', {}).get('content', '').strip()
+        except Exception as exc:
+            logging.warning('Groq chat failed: %s', exc)
+            return None
+
 
 
 class LocalLLM:
