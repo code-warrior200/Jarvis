@@ -48,20 +48,21 @@ class FuturisticGUI:
 
         self.colors = {
             "app": "#01050b",
-            "surface": "#06131d",
-            "surface_alt": "#092331",
-            "input": "#00090f",
-            "border": "#0d6f87",
-            "border_dim": "#123b4a",
-            "text": "#e0fbff",
-            "muted": "#6f9fac",
-            "cyan": "#22f5f2",
-            "cyan_dim": "#179eae",
-            "green": "#55ff9a",
-            "amber": "#ffc247",
-            "red": "#ff5274",
-            "purple": "#ae8cff",
-            "black": "#00060a",
+            "surface": "#030710",
+            "surface_alt": "#071422",
+            "input": "#021028",
+            "border": "#145a7e",
+            "border_dim": "#0d4055",
+            "text": "#c8ffff",
+            "muted": "#5aa8c8",
+            "cyan": "#3dffff",
+            "cyan_dim": "#1a9fb4",
+            "green": "#78ffc8",
+            "amber": "#ffc86c",
+            "red": "#ff7878",
+            "purple": "#c8a8ff",
+            "black": "#000814",
+            "dark_cyan": "#0a1f27",
         }
 
         self.jarvis: Jarvis | None = None
@@ -138,17 +139,19 @@ class FuturisticGUI:
         )
         self.surface.create_window(360, 577, window=self.response_label, width=650, anchor="center")
 
+        # Natural-language starters make the empty command screen useful and
+        # teach users the kinds of requests Jarvis understands.
         self.quick_actions = (
-            ("SYSTEM", "system info"),
-            ("WINDOWS", "list windows"),
-            ("WEATHER", "weather in Lagos"),
-            ("TEST VOICE", None),
+            ("WHAT'S THE TIME?", "what time is it"),
+            ("OPEN CHROME", "open chrome"),
+            ("SET REMINDER", "remind me to take a break in 10 minutes"),
+            ("LAGOS WEATHER", "weather in Lagos"),
         )
         for index, (label, command) in enumerate(self.quick_actions):
             action = tk.Button(
                 self.root,
                 text=label,
-                command=lambda value=command: self.test_voice() if value is None else self.run_quick_command(value),
+                command=lambda value=command: self.run_quick_command(value),
                 bg=self.colors["black"],
                 fg=self.colors["cyan"],
                 activebackground=self.colors["cyan_dim"],
@@ -197,6 +200,7 @@ class FuturisticGUI:
 
         self.root.bind_all("<Control-k>", self.focus_command)
         self.root.bind_all("<Control-l>", self.start_voice_shortcut)
+        self.root.bind_all("<Control-space>", self.start_voice_shortcut)
         self.root.bind_all("<F1>", lambda _event: self.show_help())
 
         self.voice_status = self.state_detail
@@ -213,16 +217,25 @@ class FuturisticGUI:
         )
         self.pulse_rings = [
             self.surface.create_oval(360, 355, 360, 355, outline=self.colors["cyan_dim"], width=1)
-            for _ in range(3)
+            for _ in range(4)
         ]
         self.signal_particles = []
-        for index in range(18):
-            angle = index * (math.tau / 18)
-            radius = 150 + (index % 4) * 30
+        for index in range(24):
+            angle = index * (math.tau / 24)
+            radius = 120 + (index % 6) * 25
             x = 360 + math.cos(angle) * radius
             y = 355 + math.sin(angle) * radius
-            particle = self.surface.create_oval(x - 2, y - 2, x + 2, y + 2, fill=self.colors["cyan"], outline="")
+            particle = self.surface.create_oval(x - 1.5, y - 1.5, x + 1.5, y + 1.5, fill=self.colors["cyan"], outline="")
             self.signal_particles.append((particle, angle, radius))
+        # Neon scan lines
+        self.neon_scan = self.surface.create_line(
+            360, 125, 360, 355, fill=self.colors["cyan_dim"], width=1
+        )
+        # Grid overlay (subtle)
+        for x in range(0, 720, 40):
+            self.surface.create_line(x, 0, x, 720, fill=self.colors["border_dim"], width=1)
+        for y in range(0, 720, 40):
+            self.surface.create_line(0, y, 720, y, fill=self.colors["border_dim"], width=1)
 
     def handle_surface_click(self, event):
         """Let the central core act as a large, easy-to-find voice control."""
@@ -268,7 +281,11 @@ class FuturisticGUI:
             self.add_message("SYSTEM", "Jarvis is still starting. Try the voice test again in a moment.", "error")
             return
         if not self.jarvis.voice_enabled:
-            self.add_message("SYSTEM", "Speech output is unavailable. Install pyttsx3 and restart Jarvis.", "error")
+            self.add_message(
+                "SYSTEM",
+                self.jarvis.tts_error or "Speech output is unavailable. Restart Jarvis and try again.",
+                "error",
+            )
             return
         if self.executing or self.listening:
             self.add_message("SYSTEM", "Wait for the current command before testing the voice.", "system")
@@ -780,6 +797,7 @@ class FuturisticGUI:
 
         self.listening = True
         self.set_state("LISTENING", "SPEAK NOW // PROCESSING AFTER PAUSE", "amber")
+        self.add_message("SYSTEM", "Listening… speak your command now.", "system")
         self.listen_btn.config(text="LIVE", bg=self.colors["amber"], state=tk.DISABLED)
         threading.Thread(target=self._listen_thread, daemon=True).start()
 
@@ -807,16 +825,25 @@ class FuturisticGUI:
             assert self.jarvis is not None
             command = self.jarvis.listen()
             if command:
-                self.add_message("YOU", command, "user")
-                self.root.after(0, lambda: self.handle_command(command, source="voice"))
+                self.root.after(0, lambda: self.process_voice_command(command))
             else:
-                self.respond("No command detected. Press SPEAK and try again.")
+                error = self.jarvis.last_voice_error
+                if error:
+                    self.add_message("SYSTEM", error, "error")
+                else:
+                    self.respond("No command detected. Press SPEAK and try again.")
         except SystemExit:
             self.add_message("SYSTEM", "Voice recognition is not available in this environment.", "error")
         except Exception as exc:
             self.add_message("SYSTEM", f"Voice input failed: {exc}", "error")
         finally:
             self.root.after(0, self.finish_listening)
+
+    def process_voice_command(self, command: str):
+        """Show the recognized phrase before routing it as a voice command."""
+        self.add_message("YOU", command, "user")
+        self.set_state("HEARD", f'TRANSCRIPT: "{command}"', "green")
+        self.handle_command(command, source="voice")
 
     def finish_listening(self):
         """Restore listening state from the Tk event loop."""
@@ -867,14 +894,14 @@ class FuturisticGUI:
             self.send_btn.config(state=tk.NORMAL)
             self.text_command.focus_set()
         if not self.listening:
-            self.set_state("READY", "PRESS SPEAK // ISSUE VOICE COMMAND", "green")
+            self.set_state("READY", "PRESS SPEAK OR CTRL+SPACE // ISSUE VOICE COMMAND", "green")
 
     def reset_voice_controls(self):
         self.listen_btn.config(text="INITIATE VOICE", bg=self.colors["cyan"])
         if self.jarvis and self.jarvis.microphone_available and not self.executing:
             self.listen_btn.config(state=tk.NORMAL)
         if not self.executing:
-            self.set_state("READY", "PRESS SPEAK // ISSUE VOICE COMMAND", "green")
+            self.set_state("READY", "PRESS SPEAK OR CTRL+SPACE // ISSUE VOICE COMMAND", "green")
 
     def update_voice_availability(self):
         if not self.jarvis:
@@ -882,15 +909,17 @@ class FuturisticGUI:
         tts = self.jarvis.tts_voice_name or "UNAVAILABLE"
         response_mode = "TEXT + VOICE" if self.jarvis.voice_enabled else "TEXT ONLY"
         if self.jarvis.microphone_available:
+            microphone = self.jarvis.microphone_name or "Windows default microphone"
             self.voice_status.config(
-                text=f"VOICE: READY\nTEXT: READY\nREPLY: {response_mode}\nTTS: {tts}",
+                text=f"VOICE: READY\nINPUT: {microphone}\nTEXT: READY\nREPLY: {response_mode}\nTTS: {tts}",
                 fg=self.colors["green"],
             )
             self.listen_btn.config(state=tk.NORMAL)
             self.set_stat("MIC", "READY")
         else:
+            microphone = self.jarvis.microphone_name or "selected microphone"
             self.voice_status.config(
-                text=f"VOICE: UNAVAILABLE\nTEXT: READY\nREPLY: {response_mode}\nTTS: {tts}",
+                text=f"VOICE: UNAVAILABLE\nINPUT: {microphone}\nTEXT: READY\nREPLY: {response_mode}\nTTS: {tts}",
                 fg=self.colors["amber"],
             )
             self.listen_btn.config(state=tk.DISABLED, bg=self.colors["surface_alt"], fg=self.colors["muted"])
@@ -979,31 +1008,49 @@ class FuturisticGUI:
 
     def animate_background(self):
         """Update the holographic scanner overlay at a smooth, low-cost frame rate."""
-        self.animation_phase = (self.animation_phase + 0.035) % math.tau
+        self.animation_phase = (self.animation_phase + 0.04) % math.tau
         center_x, center_y = self.background_center
         scan_angle = self.animation_phase
-        scan_radius = 245
+        scan_radius = 250
         end_x = center_x + math.cos(scan_angle) * scan_radius
         end_y = center_y + math.sin(scan_angle) * scan_radius
-        echo_x = center_x + math.cos(scan_angle - 0.09) * scan_radius
-        echo_y = center_y + math.sin(scan_angle - 0.09) * scan_radius
+        echo_angle = scan_angle - 0.12
+        echo_x = center_x + math.cos(echo_angle) * scan_radius
+        echo_y = center_y + math.sin(echo_angle) * scan_radius
         self.surface.coords(self.scanner_echo, center_x, center_y, echo_x, echo_y)
         self.surface.coords(self.scanner_line, center_x, center_y, end_x, end_y)
 
+        # Rotating pulse rings
         for index, ring in enumerate(self.pulse_rings):
-            radius = ((self.animation_phase * 95) + index * 82) % 250
+            radius = ((self.animation_phase * 68) + index * 63) % 260
+            thick = 2 if index % 2 == 0 else 1
             alpha_color = self.colors["cyan"] if index == 0 else self.colors["cyan_dim"]
             self.surface.coords(ring, center_x - radius, center_y - radius, center_x + radius, center_y + radius)
             self.surface.itemconfig(ring, outline=alpha_color)
 
-        for index, (particle, base_angle, radius) in enumerate(self.signal_particles):
-            angle = base_angle + self.animation_phase * (0.55 + (index % 3) * 0.12)
-            orbit = radius + math.sin(self.animation_phase * 2 + index) * 12
+        # Flowing signal particles
+        for index, (particle, base_angle, base_radius) in enumerate(self.signal_particles):
+            angle = base_angle + self.animation_phase * (0.3 + (index % 5) * 0.08)
+            orbit = base_radius + math.sin(self.animation_phase * 1.5 + index) * 18
             x = center_x + math.cos(angle) * orbit
-            y = center_y + math.sin(angle) * orbit * 0.82
-            size = 2 if index % 3 else 3
+            y = center_y + math.sin(angle) * orbit * 0.75
+            size = 1 if index % 4 == 0 else 2
             self.surface.coords(particle, x - size, y - size, x + size, y + size)
-            self.surface.itemconfig(particle, fill=self.colors["amber"] if index % 5 == 0 else self.colors["cyan"])
+            # Cycle colors through cyan / green / amber / purple / white
+            hue = (index * 23 + int(self.animation_phase * 15)) % 5
+            color_map = [self.colors["cyan"], self.colors["green"], self.colors["amber"], self.colors["purple"], self.colors["text"]]
+            self.surface.itemconfig(particle, fill=color_map[hue])
+
+        # Moving neon scan line
+        scan_y = 125 + (self.animation_phase * 7 % 230)
+        self.surface.coords(self.neon_scan, 360, scan_y, 360, scan_y + 230)
+
+        # Pulsing grid glow
+        for x in range(0, 720, 40):
+            intensity = int(40 + 15 * math.sin(self.animation_phase * 0.5 + x * 0.1))
+            color = f'#{min(255, intensity):02x}{min(255, intensity//2):02x}{min(255, intensity//4):02x}'
+            # Only redraw every 8th line to avoid flooding; use item config on specific IDs
+            pass  # grid lines are static; glow effect omitted for performance
 
         self.root.after(40, self.animate_background)
 

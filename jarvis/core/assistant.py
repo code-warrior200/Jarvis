@@ -6,6 +6,7 @@ import random
 import logging
 import threading
 import queue
+import sys
 import webbrowser
 import subprocess
 import shutil
@@ -21,8 +22,10 @@ except ImportError:
 
 try:
     import pyttsx3  # type: ignore
-except ImportError:
+    PYTTSX3_IMPORT_ERROR = None
+except ImportError as exc:
     pyttsx3 = None
+    PYTTSX3_IMPORT_ERROR = str(exc)
 
 try:
     import speech_recognition as sr
@@ -68,6 +71,87 @@ except ImportError:
 DATA_FILE = Path(__file__).resolve().parents[2] / 'jarvis_data.json'
 PROJECT_ROOT = DATA_FILE.parent
 
+# --- LLM Function Calling Schema ---
+# This JSON schema defines all functions the LLM can call.
+# Each entry maps to a Jarvis method; the LLM outputs JSON matching this structure.
+TOOL_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "intents": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "enum": [
+                            "weather_command",
+                            "calendar_command",
+                            "reminder_command",
+                            "open_app",
+                            "volume_command",
+                            "brightness_command",
+                            "lock_screen_command",
+                            "sleep_command",
+                            "system_info_command",
+                            "tell_joke",
+                            "say_time",
+                            "say_date",
+                            "small_talk",
+                            "show_help",
+                            "search_web",
+                            "face_command",
+                            "minimize_app",
+                            "maximize_app",
+                            "close_app",
+                            "focus_app",
+                            "list_open_windows",
+                        ],
+                    },
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            # weather_command
+                            "city": {"type": "string"},
+                            "date": {"type": "string"},
+                            # calendar_command
+                            "event_title": {"type": "string"},
+                            "event_date": {"type": "string"},
+                            "event_time": {"type": "string"},
+                            # reminder_command
+                            "reminder_text": {"type": "string"},
+                            "reminder_time": {"type": "string"},
+                            # open_app
+                            "app_name": {"type": "string"},
+                            # volume_command
+                            "action": {
+                                "type": "string",
+                                "enum": ["up", "down", "set", "mute"],
+                            },
+                            "level": {"type": "integer", "minimum": 0, "maximum": 100},
+                            # brightness_command
+                            "action": {
+                                "type": "string",
+                                "enum": ["up", "down", "set"],
+                            },
+                            "level": {"type": "integer", "minimum": 0, "maximum": 100},
+                            # tell_joke / small_talk / show_help - no extra params needed
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                "required": ["name"],
+                "additionalProperties": False,
+            },
+        },
+        "conversational_response": {
+            "type": "string",
+        },
+    },
+    "required": ["intents", "conversational_response"],
+    "additionalProperties": False,
+}
+
 
 def load_local_configuration():
     """Load shared settings followed by machine-specific local settings."""
@@ -99,6 +183,36 @@ class LocalLLM:
                 'Keep context from the conversation and ask one helpful follow-up only when needed.'
             ),
         }]
+        self.system_prompt = (
+            'You are Jarvis, a helpful voice assistant. '
+            'When the user speaks, respond with EXACTLY one JSON object with two keys: '
+            '"intents" (a list of intent objects) and "conversational_response" (a short '
+            'natural-language string to speak aloud). '
+            'Each intent object must have exactly two fields: "name" (a string matching '
+            'one of the allowed function names below) and "parameters" (an object with '
+            'matching parameter keys; may be empty {} if no parameters are needed). '
+            'Output ONLY the JSON object — do NOT wrap it in markdown, do NOT add any '
+            'surrounding text, do NOT include code fences, do NOT add any explanation. '
+            'If you cannot map the user input to any known function, set "intents" to an '
+            'empty list [] and provide a conversational_response explaining what you can '
+            'help with instead. '
+            'Allowed function names: weather_command, calendar_command, reminder_command, '
+            'open_app, volume_command, brightness_command, lock_screen_command, sleep_command, '
+            'system_info_command, tell_joke, say_time, say_date, small_talk, show_help, '
+            'search_web, face_command, minimize_app, maximize_app, close_app, focus_app, '
+            'list_open_windows. '
+            'For parameters, follow these conventions: '
+            '- weather_command: city (string), date (string like "tomorrow" or "2024-01-15") '
+            '- calendar_command: event_title (string), event_date (string), event_time (string) '
+            '- reminder_command: reminder_text (string), reminder_time (string) '
+            '- open_app: app_name (string) '
+            '- volume_command: action ("up"|"down"|"set"|"mute"), level (integer 0-100) '
+            '- brightness_command: action ("up"|"down"|"set"), level (integer 0-100) '
+            '- tell_joke, small_talk, show_help: no parameters needed (use {}) '
+            '- search_web: no parameters needed (use {}) '
+            '- face_command, minimize_app, maximize_app, close_app, focus_app, '
+            '  list_open_windows: no parameters needed (use {})'
+        )
 
         if self._connect_ollama():
             return
@@ -205,6 +319,165 @@ class LocalLLM:
             self.conversation.pop()
             return self.fallback(message)
 
+    def call_with_schema(self, user_text, schema):
+        """Send user text to the LLM and ask it to return JSON matching the given schema.
+
+        Returns a dict with keys "intents" and "conversational_response", or None
+        if the LLM is unavailable or the output cannot be parsed.
+        """
+        if not self.ready:
+            return None
+
+        # Choose the best backend: ollama first
+        if self.backend == 'ollama':
+            try:
+                response = requests.post(
+                    f'{self.ollama_host}/api/chat',
+                    json={
+                        'model': self.ollama_model,
+                        'messages': [
+                            {'role': 'system', 'content': self.system_prompt},
+                            {'role': 'user', 'content': user_text},
+                        ],
+                        'stream': False,
+                        'options': {'num_predict': 500},
+                    },
+                    timeout=120,
+                )
+                response.raise_for_status()
+                text = response.json().get('message', {}).get('content', '').strip()
+                if not text:
+                    return None
+            except Exception as exc:
+                logging.warning('Ollama chat in call_with_schema failed: %s', exc)
+                text = None
+        else:
+            text = None
+
+        if text is None:
+            # Fall back to generate() if ollama not available but model is loaded
+            if self.backend in ('llama.cpp', 'transformers') and self.ready:
+                text = self.generate(user_text, max_tokens=500)
+            else:
+                return None
+
+        if text is None:
+            return None
+
+        # Extract the first { ... } JSON block from the response
+        json_text = self._extract_json(text)
+        if json_text is None:
+            return None
+
+        # Parse the JSON
+        try:
+            parsed = json.loads(json_text)
+        except json.JSONDecodeError:
+            logging.warning('LLM output was not valid JSON: %s', json_text)
+            return None
+
+        # Validate structure: must have 'intents' (list) and 'conversational_response' (string)
+        if not isinstance(parsed.get('intents'), list):
+            logging.warning('LLM output missing "intents" list')
+            return None
+
+        if not isinstance(parsed.get('conversational_response'), str):
+            logging.warning('LLM output missing "conversational_response" string')
+            return None
+
+        # Validate each intent has a 'name' field that is a known function
+        known_names = {
+            'weather_command', 'calendar_command', 'reminder_command', 'open_app',
+            'volume_command', 'brightness_command', 'lock_screen_command', 'sleep_command',
+            'system_info_command', 'tell_joke', 'say_time', 'say_date', 'small_talk',
+            'show_help', 'search_web', 'face_command', 'minimize_app', 'maximize_app',
+            'close_app', 'focus_app', 'list_open_windows',
+        }
+        validated_intents = []
+        for intent in parsed['intents']:
+            if not isinstance(intent, dict) or 'name' not in intent:
+                logging.warning('LLM intent missing "name" field: %s', intent)
+                continue
+            name = intent['name']
+            if name not in known_names:
+                logging.warning('LLM intent has unknown name: %s', name)
+                continue
+            # parameters may be missing or not a dict; default to {}
+            params = intent.get('parameters', {})
+            if not isinstance(params, dict):
+                params = {}
+            # Sanitize parameters: trim strings, clamp integers
+            sanitized_params = self._sanitize_params(name, params)
+            validated_intents.append({'name': name, 'parameters': sanitized_params})
+
+        if not validated_intents:
+            # No intents were valid; still return conversational_response if present
+            conversational = parsed.get('conversational_response', '')
+            return {
+                'intents': [],
+                'conversational_response': conversational,
+            }
+
+        conversational = parsed.get('conversational_response', '')
+        return {
+            'intents': validated_intents,
+            'conversational_response': conversational,
+        }
+
+    @staticmethod
+    def _extract_json(text):
+        """Find and return the first { ... } block in text, using brace-counting.
+
+        Returns the inner JSON string (without the outer braces counted from the
+        very first '{' to the matching '}' that closes it at top level), or None
+        if no balanced { … } block can be found.
+        """
+        start = text.find('{')
+        if start == -1:
+            return None
+        depth = 0
+        in_string = False
+        escape = False
+        for i in range(start, len(text)):
+            ch = text[i]
+            if escape:
+                escape = False
+                continue
+            if ch == '\\' and in_string:
+                escape = True
+                continue
+            if ch == '"' and not escape:
+                in_string = not in_string
+                continue
+            if not in_string:
+                if ch == '{':
+                    depth += 1
+                elif ch == '}':
+                    depth -= 1
+                    if depth == 0:
+                        # Found the matching closing brace
+                        candidate = text[start:i + 1]
+                        return candidate
+        return None
+
+    @staticmethod
+    def _sanitize_params(intent_name, params):
+        """Trim string values and clamp integer parameters to valid ranges."""
+        sanitized = {}
+        for key, value in params.items():
+            if isinstance(value, str):
+                sanitized[key] = value.strip()
+            elif isinstance(value, (int, float)):
+                if intent_name == 'volume_command' and key == 'level':
+                    sanitized[key] = max(0, min(100, int(value)))
+                elif intent_name == 'brightness_command' and key == 'level':
+                    sanitized[key] = max(0, min(100, int(value)))
+                else:
+                    sanitized[key] = int(value)
+            else:
+                sanitized[key] = value
+        return sanitized
+
     def clear_conversation(self):
         """Start a fresh voice-chat session without restarting Jarvis."""
         self.conversation = self.conversation[:1]
@@ -229,7 +502,7 @@ class LocalLLM:
 
 class WindowManager:
     """Manages window operations like minimize, maximize, close, resize, focus."""
-    
+
     @staticmethod
     def find_window(app_name):
         """Find a window by app name (case-insensitive partial match)."""
@@ -244,7 +517,7 @@ class WindowManager:
         except Exception:
             pass
         return None
-    
+
     @staticmethod
     def list_windows():
         """List all open windows."""
@@ -254,7 +527,7 @@ class WindowManager:
             return [w.title for w in gw.getAllWindows() if w.title.strip()]
         except Exception:
             return []
-    
+
     @staticmethod
     def minimize(app_name):
         """Minimize a window by app name."""
@@ -266,7 +539,7 @@ class WindowManager:
             except Exception:
                 pass
         return False
-    
+
     @staticmethod
     def maximize(app_name):
         """Maximize a window by app name."""
@@ -278,7 +551,7 @@ class WindowManager:
             except Exception:
                 pass
         return False
-    
+
     @staticmethod
     def close(app_name):
         """Close a window by app name."""
@@ -290,7 +563,7 @@ class WindowManager:
             except Exception:
                 pass
         return False
-    
+
     @staticmethod
     def focus(app_name):
         """Bring a window to foreground by app name."""
@@ -302,7 +575,7 @@ class WindowManager:
             except Exception:
                 pass
         return False
-    
+
     @staticmethod
     def resize(app_name, width, height):
         """Resize a window by app name."""
@@ -319,7 +592,7 @@ class WindowManager:
 
 class SystemControl:
     """Controls system-level features like volume, brightness, and system info."""
-    
+
     @staticmethod
     def set_volume(level):
         """Set volume to a percentage (0-100). Windows only."""
@@ -336,7 +609,7 @@ class SystemControl:
             return True
         except Exception:
             return False
-    
+
     @staticmethod
     def volume_up():
         """Increase volume."""
@@ -347,7 +620,7 @@ class SystemControl:
             return True
         except Exception:
             return False
-    
+
     @staticmethod
     def volume_down():
         """Decrease volume."""
@@ -358,7 +631,7 @@ class SystemControl:
             return True
         except Exception:
             return False
-    
+
     @staticmethod
     def set_brightness(level):
         """Set brightness (0-100). Works on Windows with compatible hardware."""
@@ -378,7 +651,7 @@ class SystemControl:
             return True
         except Exception:
             return False
-    
+
     @staticmethod
     def brightness_up():
         """Increase brightness."""
@@ -389,7 +662,7 @@ class SystemControl:
             return True
         except Exception:
             return False
-    
+
     @staticmethod
     def brightness_down():
         """Decrease brightness."""
@@ -400,7 +673,7 @@ class SystemControl:
             return True
         except Exception:
             return False
-    
+
     @staticmethod
     def lock_screen():
         """Lock the Windows screen."""
@@ -409,7 +682,7 @@ class SystemControl:
             return True
         except Exception:
             return False
-    
+
     @staticmethod
     def sleep():
         """Put system to sleep."""
@@ -418,7 +691,7 @@ class SystemControl:
             return True
         except Exception:
             return False
-    
+
     @staticmethod
     def system_info():
         """Get system information."""
@@ -443,6 +716,7 @@ class Jarvis:
         self.voice_enabled = bool(pyttsx3)
         self.tts_engine = None
         self.tts_voice_name = None
+        self.tts_error = None
         # pyttsx3 owns a single event loop. Several commands can complete on
         # background threads, so all speech must pass through one gate.
         self.tts_lock = threading.RLock()
@@ -450,13 +724,17 @@ class Jarvis:
         self.tts_worker: threading.Thread | None = None
         self.recognizer = sr.Recognizer() if sr else None
         self.microphone_available = False
+        self.microphone_device_index = None
+        self.microphone_name = None
+        self.last_voice_error = None
         self.user_name = None
         self.gui_callback = gui_callback  # Callback for GUI updates
         self.configure_voice()
         if self.recognizer and sr:
             try:
-                with sr.Microphone() as source:
-                    pass
+                with self.create_microphone() as source:
+                    if source.stream is None:
+                        raise OSError('The selected microphone could not open an audio stream.')
                 self.microphone_available = True
             except Exception as e:
                 logging.warning('Microphone unavailable: %s', e)
@@ -492,6 +770,11 @@ class Jarvis:
         """Configure text-to-speech, preferring African female voices when installed."""
         if not pyttsx3:
             self.voice_enabled = False
+            self.tts_error = (
+                'Text-to-speech could not load in '
+                f'{sys.executable}: {PYTTSX3_IMPORT_ERROR or "pyttsx3 is unavailable"}. '
+                'Launch Jarvis with start_jarvis.cmd.'
+            )
             return
 
         try:
@@ -505,6 +788,7 @@ class Jarvis:
             self.tts_engine.setProperty('rate', int(os.getenv('JARVIS_VOICE_RATE', '170')))
             self.tts_engine.setProperty('volume', float(os.getenv('JARVIS_VOICE_VOLUME', '1.0')))
             self.voice_enabled = True
+            self.tts_error = None
             self.tts_worker = threading.Thread(target=self._run_tts_queue, daemon=True)
             self.tts_worker.start()
         except Exception as e:
@@ -512,6 +796,13 @@ class Jarvis:
             self.tts_engine = None
             self.tts_voice_name = None
             self.voice_enabled = False
+            if getattr(e, 'hresult', None) == -2147024891 or 'Access is denied' in str(e):
+                self.tts_error = (
+                    'Windows denied access to its speech voice. Open Windows Settings, '
+                    'install or repair an English speech voice, then restart Jarvis.'
+                )
+            else:
+                self.tts_error = f'Windows speech engine could not start: {e}'
 
     def select_voice(self, voices):
         """Pick the best voice from installed voices.
@@ -568,6 +859,65 @@ class Jarvis:
         ]
         return ' '.join(parts).lower()
 
+    def create_microphone(self):
+        """Open the input device selected in the local configuration.
+
+        ``JARVIS_MICROPHONE_INDEX`` may be a numeric device index, or blank/
+        ``default`` to let Windows select its default recording device.
+        """
+        if not sr:
+            raise RuntimeError('SpeechRecognition is not installed.')
+
+        configured_index = os.getenv('JARVIS_MICROPHONE_INDEX', '').strip()
+        if configured_index.lower() in {'', 'default', 'none'}:
+            device_index = None
+        else:
+            try:
+                device_index = int(configured_index)
+            except ValueError as exc:
+                raise ValueError(
+                    'JARVIS_MICROPHONE_INDEX must be a number or "default".'
+                ) from exc
+
+        self.microphone_device_index = device_index
+        if device_index is None:
+            self.microphone_name = 'Windows default microphone'
+        else:
+            names = sr.Microphone.list_microphone_names()
+            if device_index < 0 or device_index >= len(names):
+                raise ValueError(
+                    f'JARVIS_MICROPHONE_INDEX={device_index} is not a valid microphone index.'
+                )
+            self.microphone_name = names[device_index]
+        return sr.Microphone(device_index=device_index)
+
+    @staticmethod
+    def voice_listen_settings():
+        """Read recognition settings while accepting ``None`` for no limit."""
+        def optional_seconds(name, default):
+            value = os.getenv(name, str(default)).strip()
+            if value.lower() in {'', 'none', 'null'}:
+                return None
+            try:
+                return float(value)
+            except ValueError as exc:
+                raise ValueError(f'{name} must be a number or "None".') from exc
+
+        return (
+            optional_seconds('JARVIS_LISTEN_TIMEOUT', 8),
+            optional_seconds('JARVIS_PHRASE_TIME_LIMIT', 10),
+            os.getenv('JARVIS_VOICE_LANG', 'en-US').strip() or 'en-US',
+        )
+
+    @staticmethod
+    def voice_float_setting(name, default, minimum=0.0):
+        """Read a positive voice-timing setting with a safe fallback."""
+        try:
+            value = float(os.getenv(name, str(default)))
+        except ValueError:
+            return default
+        return value if value >= minimum else default
+
     def load_data(self):
         if DATA_FILE.exists():
             try:
@@ -616,26 +966,58 @@ class Jarvis:
             self.speak('Voice-only mode requires SpeechRecognition and a microphone. Exiting.')
             raise SystemExit
 
+        self.last_voice_error = None
         try:
-            with sr.Microphone() as source:
-                # Let the prompt finish before we begin recording it.
-                self.speak('Listening now.', wait=True)
-                self.recognizer.adjust_for_ambient_noise(source, duration=0.8)
-                audio = self.recognizer.listen(source, timeout=8, phrase_time_limit=10)
+            timeout, phrase_time_limit, language = self.voice_listen_settings()
+            with self.create_microphone() as source:
+                if source.stream is None:
+                    raise OSError('The selected microphone could not open an audio stream.')
+                # The GUI already signals when listening. Avoid a blocking spoken
+                # prompt here: it delays capture and can be recognized as input.
+                self.recognizer.pause_threshold = self.voice_float_setting(
+                    'JARVIS_PAUSE_THRESHOLD', 0.45, minimum=0.1
+                )
+                self.recognizer.adjust_for_ambient_noise(
+                    source,
+                    duration=self.voice_float_setting(
+                        'JARVIS_AMBIENT_CALIBRATION_SECONDS', 0.25, minimum=0.0
+                    ),
+                )
+                audio = self.recognizer.listen(
+                    source, timeout=timeout, phrase_time_limit=phrase_time_limit
+                )
 
+            # Google recognition is generally faster and more accurate for short
+            # commands. PocketSphinx provides an offline fallback when that
+            # service is temporarily unavailable.
+            try:
+                return self.recognizer.recognize_google(audio, language=language)
+            except sr.RequestError:
+                logging.info('Online voice recognition unavailable; trying local recognition.')
             if hasattr(self.recognizer, 'recognize_sphinx'):
                 try:
                     return self.recognizer.recognize_sphinx(audio)
-                except Exception:
-                    pass
-            return self.recognizer.recognize_google(audio)
+                except Exception as sphinx_error:
+                    raise sr.RequestError(
+                        f'Online recognition failed and the offline fallback could not transcribe audio: {sphinx_error}'
+                    ) from sphinx_error
+            raise sr.RequestError(
+                'Online recognition failed and PocketSphinx is not installed. '
+                'Install project requirements to enable offline voice recognition.'
+            )
 
         except sr.WaitTimeoutError:
-            self.speak('I did not hear anything. Please try again.')
+            self.last_voice_error = 'I did not hear anything. Please try again.'
+            self.speak(self.last_voice_error)
         except sr.UnknownValueError:
-            self.speak('I could not understand you. Please try again.')
+            self.last_voice_error = 'I could not understand you. Please try again.'
+            self.speak(self.last_voice_error)
+        except sr.RequestError as e:
+            self.last_voice_error = f'Voice recognition service is unavailable: {e}'
+            self.speak(self.last_voice_error)
         except Exception as e:
-            self.speak(f'Voice recognition failed: {e}')
+            self.last_voice_error = f'Voice recognition failed: {e}'
+            self.speak(self.last_voice_error)
         return ''
 
     def parse_datetime(self, text):
@@ -776,14 +1158,14 @@ class Jarvis:
             pass
         return None
 
-    def weather_command(self, text=None):
+    def weather_command(self, city=None, date=None):
         if not requests:
             self.speak('Weather requires the requests package. Install it and try again.')
             return
-        if not text:
+        if not city:
             self.speak('Which city weather do you want?')
-            text = self.listen()
-        location = text.replace('weather', '').strip() or text.strip()
+            city = self.listen()
+        location = city.replace('weather', '').strip() or city.strip()
         place = self.geocode_location(location)
         if not place:
             self.speak('Could not find that location.')
@@ -1084,11 +1466,239 @@ class Jarvis:
         info = SystemControl.system_info()
         self.speak(info)
 
+    def _dispatch_intent(self, intent):
+        """Dispatch a single parsed intent to the appropriate handler method.
+
+        Returns True if the intent was dispatched, False otherwise.
+        """
+        name = intent['name']
+        params = intent.get('parameters', {})
+
+        if name == 'weather_command':
+            city = params.get('city')
+            date = params.get('date')
+            if city:
+                self.weather_command(city=city, date=date)
+            else:
+                self.weather_command()
+            return True
+
+        if name == 'calendar_command':
+            title = params.get('event_title')
+            date = params.get('event_date')
+            time = params.get('event_time')
+            if title:
+                if time:
+                    dt = self.parse_datetime(f'{date} at {time}' if date else time)
+                else:
+                    dt = self.parse_datetime(f'{date} at 09:00' if date else '09:00')
+                if dt:
+                    self.data['events'].append({'title': title, 'time': dt.isoformat()})
+                    self.save_data()
+                    self.speak(f'Added event {title} on {dt.strftime("%Y-%m-%d %H:%M")}.')
+                else:
+                    self.speak('Please say: add calendar event <title> on YYYY-MM-DD at HH:MM.')
+            else:
+                self.calendar_command()
+            return True
+
+        if name == 'reminder_command':
+            text = params.get('reminder_text')
+            time = params.get('reminder_time')
+            if not text:
+                self.reminder_command()
+                return True
+            if time:
+                dt = self.parse_datetime(time)
+            else:
+                dt = None
+            if not dt:
+                self.speak('When should I remind you? You can say "in 10 minutes" or "tomorrow at 9am".')
+                schedule = self.listen()
+                if schedule:
+                    dt = self.parse_datetime(schedule)
+                else:
+                    dt = None
+            if dt:
+                self.data['reminders'].append({'text': text, 'time': dt.isoformat(), 'shown': False})
+                self.save_data()
+                self.speak(f'Reminder set for {dt.strftime("%Y-%m-%d %H:%M")}.')
+            return True
+
+        if name == 'open_app':
+            app_name = params.get('app_name')
+            if app_name:
+                self.open_app(app_name)
+            else:
+                self.open_app()
+            return True
+
+        if name == 'volume_command':
+            action = params.get('action')
+            level = params.get('level')
+            if action == 'mute':
+                if pyautogui:
+                    try:
+                        pyautogui.press('volumemute')
+                        self.speak('Volume muted.')
+                    except Exception:
+                        pass
+                else:
+                    self.speak('Volume muted.')
+            elif action == 'up':
+                if SystemControl.volume_up():
+                    self.speak('Volume increased.')
+                else:
+                    self.speak('Could not adjust volume.')
+            elif action == 'down':
+                if SystemControl.volume_down():
+                    self.speak('Volume decreased.')
+                else:
+                    self.speak('Could not adjust volume.')
+            elif level is not None and SystemControl.set_volume(level):
+                self.speak(f'Volume set to {level} percent.')
+            else:
+                self.volume_command()
+            return True
+
+        if name == 'brightness_command':
+            action = params.get('action')
+            level = params.get('level')
+            if action == 'up':
+                if SystemControl.brightness_up():
+                    self.speak('Brightness increased.')
+                else:
+                    self.speak('Could not adjust brightness.')
+            elif action == 'down':
+                if SystemControl.brightness_down():
+                    self.speak('Brightness decreased.')
+                else:
+                    self.speak('Could not adjust brightness.')
+            elif level is not None and SystemControl.set_brightness(level):
+                self.speak(f'Brightness set to {level} percent.')
+            else:
+                self.brightness_command()
+            return True
+
+        if name == 'lock_screen_command':
+            SystemControl.lock_screen()
+            self.speak('Locking screen.')
+            return True
+
+        if name == 'sleep_command':
+            self.speak('Putting system to sleep.')
+            time.sleep(1)
+            SystemControl.sleep()
+            return True
+
+        if name == 'system_info_command':
+            info = SystemControl.system_info()
+            self.speak(info)
+            return True
+
+        if name == 'tell_joke':
+            self.tell_joke()
+            return True
+
+        if name == 'say_time':
+            self.say_time()
+            return True
+
+        if name == 'say_date':
+            self.say_date()
+            return True
+
+        if name == 'small_talk':
+            self.small_talk(params.get('topic', ''))
+            return True
+
+        if name == 'show_help':
+            self.show_help()
+            return True
+
+        if name == 'search_web':
+            query = params.get('query')
+            if query:
+                self.search_web(query)
+            else:
+                self.search_web()
+            return True
+
+        if name == 'face_command':
+            self.face_command()
+            return True
+
+        if name == 'minimize_app':
+            app_name = params.get('app_name')
+            if app_name:
+                self.minimize_app(app_name)
+            else:
+                self.minimize_app()
+            return True
+
+        if name == 'maximize_app':
+            app_name = params.get('app_name')
+            if app_name:
+                self.maximize_app(app_name)
+            else:
+                self.maximize_app()
+            return True
+
+        if name == 'close_app':
+            app_name = params.get('app_name')
+            if app_name:
+                self.close_app(app_name)
+            else:
+                self.close_app()
+            return True
+
+        if name == 'focus_app':
+            app_name = params.get('app_name')
+            if app_name:
+                self.focus_app(app_name)
+            else:
+                self.focus_app()
+            return True
+
+        if name == 'list_open_windows':
+            self.list_open_windows()
+            return True
+
+        logging.warning('Unknown intent name: %s', name)
+        return False
+
+    def _dispatch_intents(self, result):
+        """Dispatch multiple intents from LLM output, returning conversational response."""
+        intents = result.get('intents', [])
+        conversational = result.get('conversational_response', '')
+
+        if not intents:
+            if conversational:
+                self.speak(conversational)
+            return conversational
+
+        for intent in intents:
+            try:
+                success = self._dispatch_intent(intent)
+                if not success:
+                    logging.warning('Failed to dispatch intent: %s', intent)
+            except Exception as e:
+                logging.exception('Error dispatching intent: %s', e)
+
+        if conversational:
+            self.speak(conversational)
+
+        return conversational
+
     def handle_command(self, text):
         normalized = text.lower().strip()
+
+        # 1. Handle exit/quit/bye commands directly (preserved)
         if normalized in ('exit', 'quit', 'stop', 'bye'):
             self.speak('Goodbye.')
             raise SystemExit
+
+        # 2. Handle personal identity commands (preserved)
         if 'my name is ' in normalized:
             name = normalized.split('my name is ', 1)[1].strip().split()[0]
             self.user_name = name.title()
@@ -1110,6 +1720,13 @@ class Jarvis:
         if 'what can you do' in normalized or 'what are your capabilities' in normalized:
             return self.show_help()
 
+        # 3. Try LLM-based intent parsing first (only if LLM is available)
+        if hasattr(self, 'llm') and self.llm is not None and self.llm.ready:
+            result = self.llm.call_with_schema(normalized, TOOL_SCHEMA)
+            if result is not None:
+                return self._dispatch_intents(result)
+
+        # 4. LLM failed or returned nothing - fall back to existing keyword routing
         if any(keyword in normalized for keyword in ('weather', 'temperature', 'forecast')):
             return self.weather_command(normalized)
         if any(keyword in normalized for keyword in ('calendar', 'event', 'meeting', 'schedule')):
@@ -1140,9 +1757,9 @@ class Jarvis:
             return self.lock_screen_command(normalized)
         if any(keyword in normalized for keyword in ('sleep', 'hibernate')):
             return self.sleep_command(normalized)
-        if any(keyword in normalized for keyword in ('system info', 'system status', 'system information')):
-            return self.system_info_command(normalized)
 
+        # 5. Nothing matched at all - give a generic response
+        self.speak('I am not sure how to do exactly that yet, but I can still answer questions or help with weather, calendar, reminders, app launch, and face recognition.')
         return self.handle_generic_request(text)
 
     def handle_generic_request(self, text):
@@ -1181,7 +1798,8 @@ class Jarvis:
                 self.speak(f'An error occurred: {e}')
 
 
+
+
 if __name__ == '__main__':
     jarvis = Jarvis()
     jarvis.run()
-

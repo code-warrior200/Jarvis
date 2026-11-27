@@ -9,21 +9,21 @@ import sys
 
 def main():
     """Main launcher function"""
-    
+
     # Try to import tkinter for GUI
     try:
         import tkinter as tk
-        print("[✓] GUI available - launching Jarvis with graphical interface...")
-        
+        print("[OK] GUI available - launching Jarvis with graphical interface...")
+
         # Import and run GUI
         from jarvis.ui import run_gui
         run_gui()
-        
+
     except ImportError:
         print("[*] tkinter not available - using terminal interface...")
         print("[*] For GUI support, ensure tkinter is installed")
         print()
-        
+
         # Fallback to terminal
         from jarvis.core import Jarvis
         jarvis = Jarvis()
