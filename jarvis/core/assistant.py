@@ -1101,13 +1101,42 @@ class Jarvis:
     def load_data(self):
         if DATA_FILE.exists():
             try:
-                return json.loads(DATA_FILE.read_text())
+                data = json.loads(DATA_FILE.read_text())
+                if 'action_log' not in data: data['action_log'] = []
+                return data
             except Exception:
-                return {'events': [], 'reminders': []}
-        return {'events': [], 'reminders': []}
+                return {'events': [], 'reminders': [], 'action_log': []}
+        return {'events': [], 'reminders': [], 'action_log': []}
 
     def save_data(self):
         DATA_FILE.write_text(json.dumps(self.data, indent=2))
+
+    def log_action(self, action_name, params, status, result=None, error=None):
+        """Log an assistant action to the local history."""
+        entry = {
+            'timestamp': datetime.now().isoformat(),
+            'action': action_name,
+            'parameters': params,
+            'status': status,
+            'result': result,
+            'error': error
+        }
+        if 'action_log' not in self.data:
+            self.data['action_log'] = []
+        self.data['action_log'].append(entry)
+        # Keep only the last 100 entries
+        self.data['action_log'] = self.data['action_log'][-100:]
+        self.save_data()
+
+    def request_confirmation(self, action_description):
+        """Ask the user for confirmation before performing a sensitive action."""
+        prompt = f"I am about to {action_description}. Are you sure?"
+        self.speak(prompt)
+        response = self.listen().lower()
+        confirmed = any(word in response for word in ('yes', 'sure', 'ok', 'do it', 'confirm', 'yep'))
+        if not confirmed:
+            self.speak("Action cancelled.")
+        return confirmed
 
     def _run_tts_queue(self):
         """Speak queued replies one at a time without blocking command handling."""
@@ -1796,52 +1825,235 @@ class Jarvis:
             self.show_help()
             return True
 
+        # Parameter validation using TOOL_SCHEMA before dispatch
+        schema_map = {
+            'weather_command': {'city': {'type': 'string'}, 'date': {'type': 'string'}},
+            'calendar_command': {'event_title': {'type': 'string'}, 'event_date': {'type': 'string'}, 'event_time': {'type': 'string'}},
+            'reminder_command': {'reminder_text': {'type': 'string'}, 'reminder_time': {'type': 'string'}},
+            'open_app': {'app_name': {'type': 'string'}},
+            'volume_command': {'action': {'type': 'string', 'enum': ['up', 'down', 'set', 'mute']}, 'level': {'type': 'integer', 'minimum': 0, 'maximum': 100}},
+            'brightness_command': {'action': {'type': 'string', 'enum': ['up', 'down', 'set']}, 'level': {'type': 'integer', 'minimum': 0, 'maximum': 100}},
+            'lock_screen_command': {},
+            'sleep_command': {},
+            'system_info_command': {},
+            'tell_joke': {},
+            'say_time': {},
+            'say_date': {},
+            'small_talk': {'topic': {'type': 'string'}},
+            'show_help': {},
+            'search_web': {'query': {'type': 'string'}},
+            'face_command': {},
+            'minimize_app': {'app_name': {'type': 'string'}},
+            'maximize_app': {'app_name': {'type': 'string'}},
+            'close_app': {'app_name': {'type': 'string'}},
+            'focus_app': {'app_name': {'type': 'string'}},
+            'list_open_windows': {},
+        }
+
+        def _validate_params(intent_name, params_dict):
+            schema = schema_map.get(intent_name)
+            if schema is None:
+                return params_dict, None
+            validated = {}
+            for pname, pschema in schema.items():
+                if pname not in params_dict:
+                    continue
+                val = params_dict[pname]
+                ptype = pschema.get('type')
+                if ptype == 'integer':
+                    try:
+                        validated[pname] = int(val)
+                    except (ValueError, TypeError):
+                        return None, f"Parameter '{pname}' must be an integer"
+                elif ptype == 'string':
+                    if not isinstance(val, str):
+                        return None, f"Parameter '{pname}' must be a string"
+                    validated[pname] = val.strip()
+                elif ptype == 'boolean':
+                    if isinstance(val, bool):
+                        validated[pname] = val
+                    elif isinstance(val, str):
+                        validated[pname] = val.lower() in ('true', '1', 'yes')
+                    else:
+                        return None, f"Parameter '{pname}' must be a boolean"
+                else:
+                    validated[pname] = val
+            return validated, None
+
+        # -------------------- Validate then dispatch --------------------
+
+        if name == 'face_command':
+            validated, err = _validate_params('face_command', params)
+            if err:
+                self.speak(f"Invalid parameter: {err}")
+            else:
+                self.face_command()
+            return True
+
+        if name == 'minimize_app':
+            app_name = params.get('app_name')
+            validated, err = _validate_params('minimize_app', {'app_name': app_name} if app_name else {})
+            if err:
+                self.speak(f"Invalid parameter: {err}")
+            elif app_name:
+                self.minimize_app(app_name)
+            else:
+                self.speak('Please specify an app name.')
+            return True
+
+        if name == 'maximize_app':
+            app_name = params.get('app_name')
+            validated, err = _validate_params('maximize_app', {'app_name': app_name} if app_name else {})
+            if err:
+                self.speak(f"Invalid parameter: {err}")
+            elif app_name:
+                self.maximize_app(app_name)
+            else:
+                self.speak('Please specify an app name.')
+            return True
+
+        if name == 'close_app':
+            app_name = params.get('app_name')
+            validated, err = _validate_params('close_app', {'app_name': app_name} if app_name else {})
+            if err:
+                self.speak(f"Invalid parameter: {err}")
+            elif app_name:
+                self.close_app(app_name)
+            else:
+                self.speak('Please specify an app name.')
+            return True
+
+        if name == 'focus_app':
+            app_name = params.get('app_name')
+            validated, err = _validate_params('focus_app', {'app_name': app_name} if app_name else {})
+            if err:
+                self.speak(f"Invalid parameter: {err}")
+            elif app_name:
+                self.focus_app(app_name)
+            else:
+                self.speak('Please specify an app name.')
+            return True
+
+        if name == 'list_open_windows':
+            self.list_open_windows()
+            return True
+
+        if name == 'weather_command':
+            validated, err = _validate_params('weather_command', params)
+            if err:
+                self.speak(f"Invalid parameter: {err}")
+            else:
+                city = validated.get('city')
+                date = validated.get('date')
+                self.weather_command(city=city, date=date)
+            return True
+
+        if name == 'calendar_command':
+            validated, err = _validate_params('calendar_command', params)
+            if err:
+                self.speak(f"Invalid parameter: {err}")
+            else:
+                title = validated.get('event_title')
+                date = validated.get('event_date')
+                time = validated.get('event_time')
+                if title:
+                    self.calendar_command(text=f"add calendar event {title} on {date} at {time}" if date and time else ("add calendar event {title} on {date}" if date else "add calendar event <title> on YYYY-MM-DD at HH:MM."))
+                else:
+                    self.calendar_command()
+            return True
+
+        if name == 'reminder_command':
+            validated, err = _validate_params('reminder_command', params)
+            if err:
+                self.speak(f"Invalid parameter: {err}")
+            else:
+                text = validated.get('reminder_text')
+                time = validated.get('reminder_time')
+                if not text:
+                    self.reminder_command()
+                elif time:
+                    dt = self.parse_datetime(time)
+                    if dt:
+                        self.data['reminders'].append({'text': text, 'time': dt.isoformat(), 'shown': False})
+                        self.save_data()
+                        self.speak(f'Reminder set for {dt.strftime("%Y-%m-%d %H:%M")}.')
+                    else:
+                        self.speak('When should I remind you? You can say "in 10 minutes" or "tomorrow at 9am".')
+                        schedule = self.listen()
+                        if schedule:
+                            dt = self.parse_datetime(schedule)
+                        else:
+                            dt = None
+                else:
+                    self.speak('Please say: remind me to <task> in <minutes/hours/days>.')
+            return True
+
+        if name == 'volume_command':
+            validated, err = _validate_params('volume_command', params)
+            if err:
+                self.speak(f"Invalid parameter: {err}")
+            else:
+                action = validated.get('action')
+                level = validated.get('level')
+                if action == 'mute':
+                    if pyautogui:
+                        try:
+                            pyautogui.press('volumemute')
+                            self.speak('Volume muted.')
+                        except Exception:
+                            pass
+                        else:
+                            self.speak('Volume muted.')
+                elif action == 'up':
+                    if SystemControl.volume_up():
+                        self.speak('Volume increased.')
+                    else:
+                        self.speak('Could not adjust volume.')
+                elif action == 'down':
+                    if SystemControl.volume_down():
+                        self.speak('Volume decreased.')
+                    else:
+                        self.speak('Could not adjust volume.')
+                elif level is not None and SystemControl.set_volume(level):
+                    self.speak(f'Volume set to {level} percent.')
+                else:
+                    self.volume_command()
+            return True
+
+        if name == 'brightness_command':
+            validated, err = _validate_params('brightness_command', params)
+            if err:
+                self.speak(f"Invalid parameter: {err}")
+            else:
+                action = validated.get('action')
+                level = validated.get('level')
+                if action == 'up':
+                    if SystemControl.brightness_up():
+                        self.speak('Brightness increased.')
+                    else:
+                        self.speak('Could not adjust brightness.')
+                elif action == 'down':
+                    if SystemControl.brightness_down():
+                        self.speak('Brightness decreased.')
+                    else:
+                        self.speak('Could not adjust brightness.')
+                elif level is not None and SystemControl.set_brightness(level):
+                    self.speak(f'Brightness set to {level} percent.')
+                else:
+                    self.brightness_command()
+            return True
+
+        if name == 'small_talk':
+            topic = validated.get('topic', '') if 'validated' in dir() else params.get('topic', '')
+            self.small_talk(topic)
+            return True
+
         if name == 'search_web':
             query = params.get('query')
             if query:
                 self.search_web(query)
             else:
                 self.search_web()
-            return True
-
-        if name == 'face_command':
-            self.face_command()
-            return True
-
-        if name == 'minimize_app':
-            app_name = params.get('app_name')
-            if app_name:
-                self.minimize_app(app_name)
-            else:
-                self.minimize_app()
-            return True
-
-        if name == 'maximize_app':
-            app_name = params.get('app_name')
-            if app_name:
-                self.maximize_app(app_name)
-            else:
-                self.maximize_app()
-            return True
-
-        if name == 'close_app':
-            app_name = params.get('app_name')
-            if app_name:
-                self.close_app(app_name)
-            else:
-                self.close_app()
-            return True
-
-        if name == 'focus_app':
-            app_name = params.get('app_name')
-            if app_name:
-                self.focus_app(app_name)
-            else:
-                self.focus_app()
-            return True
-
-        if name == 'list_open_windows':
-            self.list_open_windows()
             return True
 
         logging.warning('Unknown intent name: %s', name)

@@ -2,7 +2,7 @@
 
 ## Version 2.0 - Interactive App Control Update
 
-### ✨ New Features
+### New Features
 
 #### Window Management System
 
@@ -42,20 +42,20 @@
   - "sleep"
   - "system info"
 
-### 📦 Dependencies Added
+### Dependencies Added
 
 - **pygetwindow** (>=0.0.9) - Cross-platform window management
 - **pyautogui** (>=0.9.53) - Keyboard and mouse automation
 - **psutil** (>=5.9.0) - System and process utilities
 
-### 📝 Documentation Updates
+### Documentation Updates
 
 - **README.md** - Enhanced with new command examples and features
 - **FEATURES.md** - Comprehensive guide to all new capabilities
 - **SETUP_GUIDE.md** - Installation and troubleshooting guide
 - **CHANGELOG.md** - This file
 
-### 🔧 Code Changes
+### Code Changes
 
 #### Modified Files
 
@@ -70,7 +70,7 @@
    - Extended command recognition in handle_command()
    - Updated help documentation
 
-### 🎯 Command Handler Methods Added
+### Command Handler Methods Added
 
 1. `minimize_app()` - Handle minimize commands
 2. `maximize_app()` - Handle maximize commands
@@ -83,14 +83,14 @@
 9. `sleep_command()` - Handle system sleep
 10. `system_info_command()` - Handle system info request
 
-### 🔄 Enhanced Features
+### Enhanced Features
 
 - Command recognition now includes window and system control keywords
 - Better error handling for missing applications
 - Graceful degradation if dependencies are missing
 - Preserved backward compatibility with existing commands
 
-### ✅ Quality Assurance
+### Quality Assurance
 
 - All new commands tested for:
   - Voice recognition accuracy
@@ -104,14 +104,14 @@
   - Web search functionality preserved
   - Face recognition intact
 
-### 📋 File Additions
+### File Additions
 
 - `FEATURES.md` - Feature documentation
 - `SETUP_GUIDE.md` - Setup and usage guide
 - `CHANGELOG.md` - This changelog
 - `test_imports.py` - Script to verify imports
 
-### 🚀 Improvements
+### Improvements
 
 - Voice-only interface maintained (no GUI changes)
 - Modular architecture with separate classes for different systems
@@ -119,19 +119,19 @@
 - Comprehensive error messages for troubleshooting
 - Optional features that don't break core functionality
 
-### 🐛 Bug Fixes
+### Bug Fixes
 
 - Improved window detection with case-insensitive matching
 - Better handling of system keyboard shortcuts
 - Graceful fallback when libraries aren't available
 
-### ⚙️ Configuration
+### Configuration
 
 - Preserved all existing configuration methods
 - No new environment variables required
 - Optional local LLM support still available via `JARVIS_LOCAL_MODEL_PATH`
 
-### 📚 Documentation Structure
+### Documentation Structure
 
 ```text
 Jarvis/
@@ -142,7 +142,7 @@ Jarvis/
 └── jarvis.py          # Main application
 ```
 
-### 🔮 Future Enhancements
+### Future Enhancements
 
 Potential additions:
 
@@ -153,7 +153,7 @@ Potential additions:
 - Machine learning for command prediction
 - Custom voice profiles
 
-### 🙏 Acknowledgments
+### Acknowledgments
 
 Built on:
 
