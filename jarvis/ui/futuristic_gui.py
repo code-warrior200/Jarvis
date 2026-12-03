@@ -15,7 +15,7 @@ from tkinter import messagebox, scrolledtext
 import tkinter as tk
 from typing import Optional
 
-from jarvis.core import Jarvis
+from jarvis.core import Jarvis, initialize_com
 
 try:
     import psutil  # type: ignore
@@ -90,6 +90,7 @@ class FuturisticGUI:
     def init_jarvis(self):
         """Initialize the assistant engine without blocking the window."""
         try:
+            initialize_com()  # Initialize COM on Windows for background thread safety
             self.jarvis = Jarvis(gui_callback=self.display_message)
             self.respond("Voice command terminal online. Initializing modules.")
             if self.jarvis.llm.backend == "ollama":

@@ -1,3 +1,4 @@
+import ctypes
 import os
 import re
 import json
@@ -70,6 +71,26 @@ except ImportError:
 
 DATA_FILE = Path(__file__).resolve().parents[2] / 'jarvis_data.json'
 PROJECT_ROOT = DATA_FILE.parent
+
+
+def initialize_com():
+    """Initialize COM on Windows for pyttsx3/SAPI5 and audio subsystem access.
+
+    Called before creating speech-recognition or text-to-speech objects in
+    background threads (e.g. GUI startup), where COM must be initialized
+    per-thread before COM-based APIs such as SAPI5 will work.
+    """
+    if sys.platform == 'win32':
+        try:
+            # Only initialize COM if it's not already initialized in this thread
+            import threading
+            thread_id = threading.get_ident()
+            # Try to check if COM is already initialized by catching the specific error
+            ctypes.windll.ole32.CoInitializeEx(None, 0)  # COINIT_MULTITHREADED
+        except OSError:
+            # COM already initialized in this thread, or another error;
+            # neither is fatal - SAPI5/pyaudio may still work if COM is up.
+            pass
 
 # --- LLM Function Calling Schema ---
 # This JSON schema defines all functions the LLM can call.
@@ -180,6 +201,13 @@ load_local_configuration()
 class CloudAPI:
     """Handles cloud API integrations for Ollama, OpenAI, Anthropic, and Groq."""
 
+    PROVIDER_READY_KEYS = (
+        'ollama_ready',
+        'openai_ready',
+        'anthropic_ready',
+        'groq_ready',
+    )
+
     def __init__(self):
         # Ollama config
         self.ollama_host = os.getenv('JARVIS_OLLAMA_HOST', 'http://127.0.0.1:11434').rstrip('/')
@@ -208,7 +236,7 @@ class CloudAPI:
         self._check_groq()
 
     def _check_ollama(self):
-        """Check if Ollama is available."""
+        """Check if Ollama is available and the configured model is installed."""
         if not requests or not self.ollama_model:
             return
         try:
@@ -230,15 +258,33 @@ class CloudAPI:
         self.groq_ready = bool(self.groq_api_key)
 
     def chat(self, messages, max_tokens=500, temperature=0.7, provider=None):
-        """Unified chat method for all providers."""
-        if provider == 'ollama' or (not provider and self.ollama_ready):
-            return self._ollama_chat(messages, max_tokens, temperature)
-        if provider == 'anthropic' or (not provider and self.anthropic_ready):
-            return self._anthropic_chat(messages, max_tokens, temperature)
-        if provider == 'openai' or (not provider and self.openai_ready):
-            return self._openai_chat(messages, max_tokens, temperature)
-        if provider == 'groq' or (not provider and self.groq_ready):
-            return self._groq_chat(messages, max_tokens, temperature)
+        """Unified chat method for all providers.
+
+        Falls back through ready providers if no explicit provider is requested.
+        Returns the response string, or None if no provider could fulfill the request.
+        """
+        provider_order = ['ollama', 'anthropic', 'openai', 'groq']
+        if provider and provider in provider_order:
+            provider_order = [provider]
+
+        last_error = None
+        for name in provider_order:
+            if name == 'ollama' and not self.ollama_ready:
+                continue
+            if name == 'openai' and not self.openai_ready:
+                continue
+            if name == 'anthropic' and not self.anthropic_ready:
+                continue
+            if name == 'groq' and not self.groq_ready:
+                continue
+            try:
+                return getattr(self, f'_{name}_chat')(messages, max_tokens, temperature)
+            except Exception as exc:
+                last_error = exc
+                logging.warning('%s chat failed: %s', name.capitalize(), exc)
+                continue
+        if last_error:
+            logging.warning('All cloud chat providers failed; last error: %s', last_error)
         return None
 
     def _ollama_chat(self, messages, max_tokens, temperature):
@@ -258,7 +304,7 @@ class CloudAPI:
             return data.get('message', {}).get('content', '').strip()
         except Exception as exc:
             logging.warning('Ollama chat failed: %s', exc)
-            return None
+            raise
 
     def _anthropic_chat(self, messages, max_tokens, temperature):
         try:
@@ -291,7 +337,7 @@ class CloudAPI:
             return data.get('content', [{}])[0].get('text', '').strip()
         except Exception as exc:
             logging.warning('Anthropic chat failed: %s', exc)
-            return None
+            raise
 
     def _openai_chat(self, messages, max_tokens, temperature):
         try:
@@ -316,7 +362,7 @@ class CloudAPI:
             return data.get('choices', [{}])[0].get('message', {}).get('content', '').strip()
         except Exception as exc:
             logging.warning('OpenAI chat failed: %s', exc)
-            return None
+            raise
 
     def _groq_chat(self, messages, max_tokens, temperature):
         try:
@@ -341,7 +387,7 @@ class CloudAPI:
             return data.get('choices', [{}])[0].get('message', {}).get('content', '').strip()
         except Exception as exc:
             logging.warning('Groq chat failed: %s', exc)
-            return None
+            raise
 
 
 

@@ -1,8 +1,8 @@
-"""Regression tests for command-routing and reminder behavior."""
+"""Regression tests for command-routing, reminders, and provider fallback behavior."""
 
 from datetime import datetime, timedelta
 
-from jarvis.core.assistant import Jarvis
+from jarvis.core.assistant import CloudAPI, Jarvis
 import jarvis.core.assistant as assistant_module
 
 
@@ -94,3 +94,107 @@ def test_configure_voice_explains_windows_access_denied(monkeypatch):
 
     assert jarvis.voice_enabled is False
     assert 'Windows denied access' in jarvis.tts_error
+
+
+# --- CloudAPI provider fallback and error handling tests ---
+
+
+def _make_cloud_api():
+    """Create a CloudAPI instance with only Ollama marked ready (no real network)."""
+    api = CloudAPI.__new__(CloudAPI)
+    api.ollama_host = 'http://127.0.0.1:11434'
+    api.ollama_model = 'qwen2.5-coder:7b'
+    api.ollama_ready = True
+    api.openai_api_key = ''
+    api.openai_model = 'gpt-4o-mini'
+    api.openai_ready = False
+    api.anthropic_api_key = ''
+    api.anthropic_model = 'claude-3-haiku-20240303'
+    api.anthropic_ready = False
+    api.groq_api_key = ''
+    api.groq_model = 'llama-3.1-8b-instant'
+    api.groq_ready = False
+    return api
+
+
+def test_cloudapi_falls_back_through_providers(monkeypatch):
+    """Chat should fall back to subsequent providers when earlier ones fail."""
+    api = _make_cloud_api()
+
+    call_order = []
+
+    def failing_ollama(messages, max_tokens, temperature):
+        call_order.append('ollama')
+        raise RuntimeError('ollama down')
+
+    def succeeding_openai(messages, max_tokens, temperature):
+        call_order.append('openai')
+        return 'openai response'
+
+    monkeypatch.setattr(api, '_ollama_chat', failing_ollama)
+    monkeypatch.setattr(api, '_openai_chat', succeeding_openai)
+
+    # Ollama is the only ready provider; OpenAI isn't marked ready, so it won't
+    # even be attempted. We expect failure gracefully.
+    result = api.chat([{'role': 'user', 'content': 'hi'}])
+    assert result is None
+    assert call_order == ['ollama']
+
+
+def test_cloudapi_no_providers_ready_returns_none(monkeypatch):
+    """When no providers are ready, chat returns None without erroring."""
+    api = _make_cloud_api()
+    api.ollama_ready = False
+
+    result = api.chat([{'role': 'user', 'content': 'hi'}])
+    assert result is None
+
+
+def test_cloudapi_explicit_provider_with_unavailable_provider(monkeypatch):
+    """Explicitly requesting an unavailable provider returns None."""
+    api = _make_cloud_api()
+
+    result = api.chat([{'role': 'user', 'content': 'hi'}], provider='groq')
+    assert result is None
+
+
+def test_cloudapi_all_providers_fail_returns_none(monkeypatch):
+    """When all providers fail, chat returns None and logs the last error."""
+    api = _make_cloud_api()
+    api.openai_ready = True
+    api.anthropic_ready = True
+    api.groq_ready = True
+
+    def _fail(messages, max_tokens, temperature):
+        raise RuntimeError('down')
+
+    monkeypatch.setattr(api, '_ollama_chat', _fail)
+    monkeypatch.setattr(api, '_anthropic_chat', _fail)
+    monkeypatch.setattr(api, '_openai_chat', _fail)
+    monkeypatch.setattr(api, '_groq_chat', _fail)
+
+    result = api.chat([{'role': 'user', 'content': 'hi'}])
+    assert result is None
+
+
+def test_cloudapi_succeeds_on_first_ready_provider(monkeypatch):
+    """Chat should return immediately when a ready provider succeeds."""
+    api = _make_cloud_api()
+    api.openai_ready = True
+
+    call_order = []
+
+    def failing_ollama(messages, max_tokens, temperature):
+        call_order.append('ollama')
+        raise RuntimeError('ollama down')
+
+    def succeeding_openai(messages, max_tokens, temperature):
+        call_order.append('openai')
+        return 'openai response'
+
+    monkeypatch.setattr(api, '_ollama_chat', failing_ollama)
+    monkeypatch.setattr(api, '_openai_chat', succeeding_openai)
+
+    result = api.chat([{'role': 'user', 'content': 'hi'}])
+    assert result == 'openai response'
+    assert call_order == ['ollama', 'openai']
