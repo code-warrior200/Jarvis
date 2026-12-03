@@ -92,6 +92,9 @@ def initialize_com():
             # neither is fatal - SAPI5/pyaudio may still work if COM is up.
             pass
 
+from jarvis.utils import * # TODO: fix import
+from jarvis.core.permissions import PermissionTier, get_permission_tier
+
 # --- LLM Function Calling Schema ---
 # This JSON schema defines all functions the LLM can call.
 # Each entry maps to a Jarvis method; the LLM outputs JSON matching this structure.
@@ -1728,6 +1731,12 @@ class Jarvis:
         """
         name = intent['name']
         params = intent.get('parameters', {})
+
+        # --- Phase 2: Permission Check ---
+        tier = get_permission_tier(name)
+        if tier == PermissionTier.CONFIRM_REQUIRED:
+            if not self.request_confirmation(name.replace('_', ' ')):
+                return True # Handled (cancelled)
 
         if name == 'weather_command':
             city = params.get('city')

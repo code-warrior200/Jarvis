@@ -1,0 +1,5 @@
+[OK] GUI available - launching Jarvis with graphical interface...
+Jarvis: Voice command terminal online. Initializing modules.
+Jarvis: Ollama connected. Local model qwen2.5-coder:7b is ready.
+Jarvis: Microphone channel ready. Say a command after pressing SPEAK.
+Jarvis: All modules are initialized. Jarvis is ready.
