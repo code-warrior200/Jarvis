@@ -112,8 +112,13 @@ class FuturisticGUI:
         self.surface = tk.Canvas(self.root, bg=self.colors["black"], highlightthickness=0)
         self.surface.pack(fill=tk.BOTH, expand=True)
         asset_path = Path(__file__).resolve().parents[1] / "assets" / "jarvis-surface.png"
-        self.surface_image = tk.PhotoImage(file=str(asset_path))
-        self.surface.create_image(0, 0, image=self.surface_image, anchor="nw")
+        self.surface_image = None
+        try:
+            self.surface_image = tk.PhotoImage(file=str(asset_path))
+            self.surface.create_image(0, 0, image=self.surface_image, anchor="nw")
+        except tk.TclError:
+            # The artwork is optional; fall back to the drawn holographic surface.
+            pass
         self.build_background_animation()
         self.surface.configure(cursor="hand2")
         self.surface.bind("<Button-1>", self.handle_surface_click)

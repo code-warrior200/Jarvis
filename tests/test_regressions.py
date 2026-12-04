@@ -37,6 +37,29 @@ def test_reminder_keeps_task_when_schedule_is_answered_later():
     assert datetime.fromisoformat(reminder["time"]) > datetime.now() + timedelta(minutes=9)
 
 
+def test_parse_datetime_rejects_empty_and_invalid_times():
+    jarvis = make_jarvis()
+
+    assert jarvis.parse_datetime(None) is None
+    assert jarvis.parse_datetime("") is None
+    assert jarvis.parse_datetime("tomorrow at 25:00") is None
+    assert jarvis.parse_datetime("2026-01-01 at 12:99") is None
+
+
+def test_intent_reminder_reports_invalid_follow_up_time():
+    jarvis = make_jarvis()
+    spoken = []
+    jarvis.speak = spoken.append
+    jarvis.listen = lambda: "next never"
+
+    assert jarvis._dispatch_intent({
+        "name": "reminder_command",
+        "parameters": {"reminder_text": "stretch"},
+    })
+    assert jarvis.data["reminders"] == []
+    assert "could not understand" in spoken[-1].lower()
+
+
 def test_listen_uses_configured_recognition_settings(monkeypatch):
     class Source:
         stream = object()

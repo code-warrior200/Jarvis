@@ -1279,6 +1279,8 @@ class Jarvis:
         return ''
 
     def parse_datetime(self, text):
+        if not isinstance(text, str) or not text.strip():
+            return None
         now = datetime.now()
         text = text.lower().strip()
         if 'in ' in text:
@@ -1303,7 +1305,10 @@ class Jarvis:
                     hour += 12
                 if ampm == 'am' and hour == 12:
                     hour = 0
-                return due.replace(hour=hour, minute=minute, second=0, microsecond=0)
+                try:
+                    return due.replace(hour=hour, minute=minute, second=0, microsecond=0)
+                except ValueError:
+                    return None
             return due.replace(hour=9, minute=0, second=0, microsecond=0)
         date_match = re.search(r'(\d{4}-\d{1,2}-\d{1,2})', text)
         time_match = re.search(r'at (\d{1,2})(?::(\d{2}))?\s*(am|pm)?', text)
@@ -1331,7 +1336,10 @@ class Jarvis:
                 hour += 12
             if ampm == 'am' and hour == 12:
                 hour = 0
-            return now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            try:
+                return now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            except ValueError:
+                return None
         return None
 
     def reminder_worker(self):
@@ -1787,6 +1795,8 @@ class Jarvis:
                 self.data['reminders'].append({'text': text, 'time': dt.isoformat(), 'shown': False})
                 self.save_data()
                 self.speak(f'Reminder set for {dt.strftime("%Y-%m-%d %H:%M")}.')
+            else:
+                self.speak('I could not understand that time. Please try again with a time such as "in 10 minutes".')
             return True
 
         if name == 'open_app':
